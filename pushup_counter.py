@@ -288,18 +288,25 @@ def draw_skeleton(frame, landmarks):
 
 # ── Portrait canvas for Reels/Shorts ─────────────────────────────────────────
 
-IG_W, IG_H    = 1080, 1920
-IG_TOP_MARGIN = 220   # keeps the video below Instagram's top UI
+IG_W, IG_H       = 1080, 1920
+IG_TOP_MARGIN    = 220   # keeps the video below Instagram's top UI
+IG_BOTTOM_MARGIN = 320   # Reels caption/actions cover roughly this much
+# panel height as drawn by draw_overlay at this canvas size (cue strip + stats)
+_SF_IG  = min(IG_W / 1280.0, IG_H / 720.0)
+PANEL_H = int(52 * _SF_IG) + int(190 * _SF_IG)
 
 def compose_portrait(frame):
-    """Place the landscape frame near the top of a 9:16 canvas.
-    Returns (canvas, y where the video ends) so the HUD can sit right below it,
-    well above the bottom ~320px that Reels UI covers."""
-    scale   = IG_W / frame.shape[1]
-    vh      = min(int(frame.shape[0] * scale), IG_H - IG_TOP_MARGIN)
-    resized = cv2.resize(frame, (IG_W, vh))
+    """Fit the frame (landscape OR portrait) onto a 9:16 canvas, always
+    reserving room below it for the HUD panel inside the Reels safe zone.
+    Returns (canvas, y where the video ends)."""
+    fh, fw  = frame.shape[:2]
+    max_vh  = IG_H - IG_TOP_MARGIN - PANEL_H - IG_BOTTOM_MARGIN
+    scale   = min(IG_W / fw, max_vh / fh)
+    vw, vh  = int(fw * scale), int(fh * scale)
+    resized = cv2.resize(frame, (vw, vh))
     canvas  = np.zeros((IG_H, IG_W, 3), dtype=np.uint8)
-    canvas[IG_TOP_MARGIN:IG_TOP_MARGIN + vh] = resized
+    x = (IG_W - vw) // 2
+    canvas[IG_TOP_MARGIN:IG_TOP_MARGIN + vh, x:x + vw] = resized
     return canvas, IG_TOP_MARGIN + vh
 
 
