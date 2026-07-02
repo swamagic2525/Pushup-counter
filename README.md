@@ -32,6 +32,9 @@ python pushup_counter.py --source ip --url http://192.168.1.x:4747/video
 
 # Pre-recorded video
 python pushup_counter.py --source video --file /path/to/video.mp4
+
+# Instagram/Shorts-ready output (1080x1920, metrics kept in the safe zone)
+python pushup_counter.py --source webcam --portrait
 ```
 
 **Controls:** `r` to reset counter, `q` to quit.

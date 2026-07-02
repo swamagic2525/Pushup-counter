@@ -38,14 +38,18 @@ MODEL_URL  = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/po
 
 if not os.path.exists(MODEL_PATH):
     print(f"Downloading pose model to {MODEL_PATH} ...")
+    # download to a temp file first — an interrupted download must not leave a
+    # half-written model that passes the exists() check on the next run
+    tmp_path = MODEL_PATH + ".download"
     try:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
-        with urllib.request.urlopen(MODEL_URL, context=ctx) as r, open(MODEL_PATH, "wb") as f:
+        with urllib.request.urlopen(MODEL_URL, context=ctx) as r, open(tmp_path, "wb") as f:
             f.write(r.read())
     except Exception:
-        subprocess.run(["curl", "-L", "-o", MODEL_PATH, MODEL_URL], check=True)
+        subprocess.run(["curl", "-L", "-o", tmp_path, MODEL_URL], check=True)
+    os.replace(tmp_path, MODEL_PATH)
     print("Download complete.")
 
 # ── MediaPipe landmark indices ────────────────────────────────────────────────
@@ -282,18 +286,38 @@ def draw_skeleton(frame, landmarks):
         cv2.circle(frame, (int(lm.x * w), int(lm.y * h)), 5, COLOR_REP, -1, cv2.LINE_AA)
 
 
+# ── Portrait canvas for Reels/Shorts ─────────────────────────────────────────
+
+IG_W, IG_H    = 1080, 1920
+IG_TOP_MARGIN = 220   # keeps the video below Instagram's top UI
+
+def compose_portrait(frame):
+    """Place the landscape frame near the top of a 9:16 canvas.
+    Returns (canvas, y where the video ends) so the HUD can sit right below it,
+    well above the bottom ~320px that Reels UI covers."""
+    scale   = IG_W / frame.shape[1]
+    vh      = min(int(frame.shape[0] * scale), IG_H - IG_TOP_MARGIN)
+    resized = cv2.resize(frame, (IG_W, vh))
+    canvas  = np.zeros((IG_H, IG_W, 3), dtype=np.uint8)
+    canvas[IG_TOP_MARGIN:IG_TOP_MARGIN + vh] = resized
+    return canvas, IG_TOP_MARGIN + vh
+
+
 # ── HUD ───────────────────────────────────────────────────────────────────────
 
-def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool):
+def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool, panel_top=None):
+    """panel_top anchors the HUD at a given y instead of the frame bottom
+    (used by portrait mode to keep it out of Instagram's UI zone)."""
     h, w = frame.shape[:2]
-    sf = h / 720.0
+    sf = min(w / 1280.0, h / 720.0)
 
     STATS_H = int(190 * sf)   # bottom stats bar
     CUE_H   = int(52 * sf)    # cue strip sits above stats
     LEFT_W  = int(240 * sf)   # REPS column width
 
-    stats_y = h - STATS_H          # top of stats bar
-    cue_y   = stats_y - CUE_H      # top of cue strip (= above stats)
+    cue_y   = panel_top if panel_top is not None else h - STATS_H - CUE_H
+    stats_y = cue_y + CUE_H        # top of stats bar
+    bottom  = stats_y + STATS_H    # bottom edge of the panel
     accent_y = cue_y                # cyan line at very top of cue strip
 
     # ── Cue strip (ABOVE stats panel) ────────────────────────────────────────
@@ -306,7 +330,7 @@ def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool):
         text(frame, msg, (int(20 * sf), cue_y + int(36 * sf)), 0.85 * sf, color, max(2, int(2 * sf)))
 
     # ── Stats panel (bottom) ──────────────────────────────────────────────────
-    filled_rect(frame, (0, stats_y), (w, h), COLOR_PANEL, 0.93)
+    filled_rect(frame, (0, stats_y), (w, bottom), COLOR_PANEL, 0.93)
 
     # thin separator line between cue and stats
     cv2.line(frame, (0, stats_y), (w, stats_y), (50, 50, 50), 1)
@@ -322,7 +346,7 @@ def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool):
     text(frame, stage_label, (lx, stats_y + int(178 * sf)), 0.82 * sf, stage_color, max(2, int(2 * sf)))
 
     # Vertical divider
-    cv2.line(frame, (LEFT_W, stats_y + int(12 * sf)), (LEFT_W, h - int(12 * sf)), (60, 60, 60), 1)
+    cv2.line(frame, (LEFT_W, stats_y + int(12 * sf)), (LEFT_W, bottom - int(12 * sf)), (60, 60, 60), 1)
 
     # ── Right: 3 mistake columns ──────────────────────────────────────────────
     col_w = (w - LEFT_W) // 3
@@ -340,7 +364,7 @@ def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool):
         if i > 0:
             cv2.line(frame,
                      (col_x, stats_y + int(12 * sf)),
-                     (col_x, h - int(12 * sf)),
+                     (col_x, bottom - int(12 * sf)),
                      (60, 60, 60), 1)
 
         count_color = COLOR_BAD if count > 0 else COLOR_GOOD
@@ -353,7 +377,7 @@ def draw_overlay(frame, counter: RepCounter, form_issues, recording: bool):
     # controls hint — bottom-right of stats panel
     hint = "r=reset  q=quit"
     (hw, _), _ = cv2.getTextSize(hint, FONT, 0.40 * sf, 1)
-    text(frame, hint, (w - hw - int(14 * sf), h - int(8 * sf)), 0.40 * sf, (60, 60, 60), 1)
+    text(frame, hint, (w - hw - int(14 * sf), bottom - int(8 * sf)), 0.40 * sf, (60, 60, 60), 1)
 
     # ── REC indicator (top-right, above cue strip) ────────────────────────────
     if recording:
@@ -422,10 +446,10 @@ def open_source(args) -> cv2.VideoCapture:
     sys.exit(f"Unknown source: {args.source}")
 
 
-def make_writer(cap: cv2.VideoCapture, out_path: str) -> cv2.VideoWriter:
-    w   = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-    h   = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
+def make_writer(frame, fps: float, out_path: str) -> cv2.VideoWriter:
+    """Sized from an actual frame — cameras can misreport their resolution,
+    and a size mismatch makes OpenCV silently write a broken file."""
+    h, w = frame.shape[:2]
     return cv2.VideoWriter(out_path, cv2.VideoWriter_fourcc(*"mp4v"), fps, (w, h))
 
 
@@ -438,16 +462,20 @@ def main():
     parser.add_argument("--file",   type=str, default=None, help="Path to input video file")
     parser.add_argument("--output", type=str, default=None,
                         help="Output .mp4 path (default: pushup_TIMESTAMP.mp4 in current dir)")
+    parser.add_argument("--portrait", action="store_true",
+                        help="1080x1920 output for Reels/Shorts - keeps metrics in the safe zone")
     args = parser.parse_args()
 
     cap     = open_source(args)
     counter = RepCounter()
     fps_cap = cap.get(cv2.CAP_PROP_FPS) or 30.0
+    if not 0 < fps_cap <= 120:   # webcams/IP cams sometimes report 0 or garbage
+        fps_cap = 30.0
     frame_idx = 0
 
     out_path = args.output or f"pushup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.mp4"
     out_path = os.path.expanduser(out_path)
-    writer   = make_writer(cap, out_path)
+    writer   = None   # created from the first frame's real dimensions
     print(f"Recording to: {out_path}")
 
     options = vision.PoseLandmarkerOptions(
@@ -495,9 +523,23 @@ def main():
             else:
                 form_issues = [("No pose detected - check framing", COLOR_WARN)]
 
-            draw_overlay(frame, counter, form_issues, recording=True)
-            writer.write(frame)
-            cv2.imshow("Push-up Counter", frame)
+            if args.portrait:
+                out_frame, video_bottom = compose_portrait(frame)
+                draw_overlay(out_frame, counter, form_issues, recording=True,
+                             panel_top=video_bottom)
+            else:
+                out_frame = frame
+                draw_overlay(out_frame, counter, form_issues, recording=True)
+
+            if writer is None:
+                writer = make_writer(out_frame, fps_cap, out_path)
+                if not writer.isOpened():
+                    sys.exit(f"ERROR: Could not open video writer for {out_path}")
+            writer.write(out_frame)
+
+            # portrait canvas is taller than most screens - preview at half size
+            disp = cv2.resize(out_frame, (IG_W // 2, IG_H // 2)) if args.portrait else out_frame
+            cv2.imshow("Push-up Counter", disp)
 
             key = cv2.waitKey(1) & 0xFF
             if key == ord("q"):
@@ -507,7 +549,8 @@ def main():
                 print("Counter reset.")
 
     cap.release()
-    writer.release()
+    if writer is not None:
+        writer.release()
     cv2.destroyAllWindows()
 
     print(f"\nSession ended.")
